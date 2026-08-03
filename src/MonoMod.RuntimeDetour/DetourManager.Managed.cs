@@ -126,6 +126,10 @@ namespace MonoMod.RuntimeDetour
         {
             public int HasStolenTrampolines;
             public readonly ConcurrentQueue<ManagedChainNode> TrampolineStealers = new();
+            public Action? BeforeInvoke;
+
+            public void InvokeBeforeInvoke()
+                => Volatile.Read(ref BeforeInvoke)?.Invoke();
 
             public void StealTrampoline(IDetourFactory factory, ManagedChainNode node)
             {
@@ -155,6 +159,7 @@ namespace MonoMod.RuntimeDetour
         }
 
         private static readonly MethodInfo ManagedDetourSyncInfo_ReturnStolenTrampolines = typeof(ManagedDetourSyncInfo).GetMethod(nameof(ManagedDetourSyncInfo.ReturnStolenTrampolines))!;
+        private static readonly MethodInfo ManagedDetourSyncInfo_InvokeBeforeInvoke = typeof(ManagedDetourSyncInfo).GetMethod(nameof(ManagedDetourSyncInfo.InvokeBeforeInvoke))!;
 
         // The root node is the existing method. It's NextTrampoline is the method, which is the same
         // as the entry point, because we want to detour the entry point. Entry should never be targeted though.
@@ -171,6 +176,7 @@ namespace MonoMod.RuntimeDetour
             private readonly DataScope<DynamicReferenceCell> syncProxyRefScope;
 
             public bool HasILHook;
+            public bool HasPendingILHook;
 
             public RootManagedChainNode(MethodBase method)
             {
@@ -183,6 +189,8 @@ namespace MonoMod.RuntimeDetour
                     (method, il) => refScope = il.EmitNewTypedReference(SyncInfo, out _),
                     (method, il, loadSyncInfo) =>
                     {
+                        loadSyncInfo();
+                        il.Emit(OpCodes.Call, method.Module.ImportReference(ManagedDetourSyncInfo_InvokeBeforeInvoke));
                         foreach (var p in method.Parameters)
                         {
                             il.Emit(OpCodes.Ldarg, p);
@@ -200,6 +208,7 @@ namespace MonoMod.RuntimeDetour
             }
 
             private ICoreDetour? syncDetour;
+            public bool IsSyncDetourApplied => syncDetour?.IsApplied == true;
 
             public override void UpdateDetour(IDetourFactory factory, MethodBase fallback)
             {
@@ -207,13 +216,13 @@ namespace MonoMod.RuntimeDetour
 
                 Helpers.Assert(syncDetour is not null);
 
-                if (!HasILHook && Next is null && syncDetour.IsApplied)
+                if (!HasILHook && !HasPendingILHook && Next is null && syncDetour.IsApplied)
                 {
                     syncDetour.Undo();
                     syncDetour.Dispose();
                     syncDetour = null;
                 }
-                else if ((HasILHook || Next is not null) && !syncDetour.IsApplied)
+                else if ((HasILHook || HasPendingILHook || Next is not null) && !syncDetour.IsApplied)
                 {
                     syncDetour.Apply();
                 }
@@ -427,6 +436,49 @@ namespace MonoMod.RuntimeDetour
             internal readonly List<ILHookEntry> noConfigIlhooks = new();
 
             internal int ilhookVersion;
+
+            private ILHookEntry InsertILHook(SingleILHookState ilhook)
+            {
+                if (ilhook.ManagerData is not null)
+                    throw new InvalidOperationException("Trying to add an IL hook which was already added");
+
+                var entry = new ILHookEntry(ilhook);
+                ilhookVersion++;
+                if (entry.Config is { } cfg)
+                {
+                    var listNode = new DepListNode<ILHookEntry>(cfg, entry);
+                    var graphNode = new DepGraphNode<ILHookEntry>(listNode);
+
+                    ilhookGraph.Insert(graphNode);
+                    ilhook.ManagerData = graphNode;
+                }
+                else
+                {
+                    noConfigIlhooks.Add(entry);
+                    ilhook.ManagerData = entry;
+                }
+
+                return entry;
+            }
+
+            private void RemoveInsertedILHook(SingleILHookState ilhook, ILHookEntry entry)
+            {
+                switch (Interlocked.Exchange(ref ilhook.ManagerData, null))
+                {
+                    case DepGraphNode<ILHookEntry> graphNode:
+                        ilhookGraph.Remove(graphNode);
+                        break;
+                    case ILHookEntry listEntry:
+                        noConfigIlhooks.Remove(listEntry);
+                        break;
+                    case null:
+                        break;
+                    default:
+                        throw new NotSupportedException("bad managerdata?");
+                }
+                entry.Remove();
+            }
+
             public void AddILHook(SingleILHookState ilhook, bool takeLock = true)
             {
                 ILHookEntry entry;
@@ -435,25 +487,7 @@ namespace MonoMod.RuntimeDetour
                 {
                     if (takeLock)
                         detourLock.Enter(ref lockTaken);
-                    if (ilhook.ManagerData is not null)
-                        throw new InvalidOperationException("Trying to add an IL hook which was already added");
-
-                    entry = new ILHookEntry(ilhook);
-                    ilhookVersion++;
-                    if (entry.Config is { } cfg)
-                    {
-                        var listNode = new DepListNode<ILHookEntry>(cfg, entry);
-                        var graphNode = new DepGraphNode<ILHookEntry>(listNode);
-
-                        ilhookGraph.Insert(graphNode);
-
-                        ilhook.ManagerData = graphNode;
-                    }
-                    else
-                    {
-                        noConfigIlhooks.Add(entry);
-                        ilhook.ManagerData = entry;
-                    }
+                    entry = InsertILHook(ilhook);
 
                     try
                     {
@@ -463,17 +497,7 @@ namespace MonoMod.RuntimeDetour
                     catch
                     {
                         // the add failed, remove the node and re-update end of chain
-                        switch (Interlocked.Exchange(ref ilhook.ManagerData, null))
-                        {
-                            case DepGraphNode<ILHookEntry> gn:
-                                ilhookGraph.Remove(gn);
-                                break;
-                            case ILHookEntry cn:
-                                noConfigIlhooks.Remove(cn);
-                                break;
-                            default:
-                                throw new NotSupportedException("bad managerdata?");
-                        }
+                        RemoveInsertedILHook(ilhook, entry);
                         UpdateEndOfChain();
                         throw;
                     }
@@ -488,6 +512,75 @@ namespace MonoMod.RuntimeDetour
 
                 // TODO: make sure this ACTUALLY called outside of the lock
                 InvokeILHookEvent(DetourManager.ILHookApplied, ILHookApplied, ilhook);
+            }
+
+            internal void AddILHooksBatch(IReadOnlyList<SingleILHookState> ilhooks,
+                bool takeLock = true, bool invokeEvents = true)
+            {
+                if (ilhooks.Count == 0)
+                    return;
+
+                var added = new List<(SingleILHookState Hook, ILHookEntry Entry)>(ilhooks.Count);
+                var lockTaken = false;
+                try
+                {
+                    if (takeLock)
+                        detourLock.Enter(ref lockTaken);
+                    foreach (var ilhook in ilhooks)
+                        added.Add((ilhook, InsertILHook(ilhook)));
+
+                    try
+                    {
+                        PrepareEndOfChain(added[0].Hook.Factory);
+                        UpdateEndOfChain();
+                        UpdateChain(added[^1].Hook.Factory, out _);
+                    }
+                    catch
+                    {
+                        for (var index = added.Count - 1; index >= 0; index--)
+                            RemoveInsertedILHook(added[index].Hook, added[index].Entry);
+                        UpdateEndOfChain();
+                        UpdateChain(added[0].Hook.Factory, out _);
+                        throw;
+                    }
+                }
+                finally
+                {
+                    if (lockTaken)
+                        detourLock.Exit(true);
+                }
+
+                if (invokeEvents)
+                    InvokeILHooksApplied(ilhooks);
+            }
+
+            internal void InvokeILHooksApplied(IReadOnlyList<SingleILHookState> ilhooks)
+            {
+                foreach (var hook in ilhooks)
+                    InvokeILHookEvent(DetourManager.ILHookApplied, ILHookApplied, hook);
+            }
+
+            internal void ActivateILHookTransactionGate(Action beforeInvoke, IDetourFactory factory)
+            {
+                if (detourList.HasPendingILHook && ReferenceEquals(Volatile.Read(ref detourList.SyncInfo.BeforeInvoke), beforeInvoke))
+                    return;
+
+                PrepareEndOfChain(factory);
+                Volatile.Write(ref detourList.SyncInfo.BeforeInvoke, beforeInvoke);
+                detourList.HasPendingILHook = true;
+                if (!detourList.IsSyncDetourApplied)
+                    UpdateChain(factory, out _);
+            }
+
+            internal void DeactivateILHookTransactionGate(Action beforeInvoke, IDetourFactory factory)
+            {
+                if (!ReferenceEquals(Volatile.Read(ref detourList.SyncInfo.BeforeInvoke), beforeInvoke))
+                    return;
+
+                Volatile.Write(ref detourList.SyncInfo.BeforeInvoke, null);
+                detourList.HasPendingILHook = false;
+                if (!detourList.HasILHook && detourList.Next is null)
+                    UpdateChain(factory, out _);
             }
 
             public void RemoveILHook(SingleILHookState ilhook, bool takeLock = true)
