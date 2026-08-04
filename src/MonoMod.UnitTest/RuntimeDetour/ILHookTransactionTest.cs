@@ -62,6 +62,35 @@ namespace MonoMod.UnitTest
         }
 
         [Fact]
+        public void ImmediateOrderCommitsBeforeApplyReturns()
+        {
+            var manipulatorCalls = 0;
+
+            using var transaction = ILHookTransaction.Begin();
+            using var deferredHook = new ILHook(
+                typeof(ILHookTransactionTest).GetMethod(nameof(SecondTarget), BindingFlags.Static | BindingFlags.NonPublic)!,
+                AddOneToReturnValue);
+            using (ILHookTransaction.EnterOrder(0, flushImmediately: true))
+            using (var immediateHook = new ILHook(
+                typeof(ILHookTransactionTest).GetMethod(nameof(FirstTarget), BindingFlags.Static | BindingFlags.NonPublic)!,
+                il =>
+                {
+                    manipulatorCalls++;
+                    AddOneToReturnValue(il);
+                }))
+            {
+                Assert.Equal(1, manipulatorCalls);
+                Assert.Equal(2, FirstTarget());
+                Assert.Equal(1, transaction.PendingCount);
+            }
+
+            var result = transaction.Flush();
+            Assert.Equal(1, result.Hooks);
+            Assert.Equal(1, result.Targets);
+            Assert.Equal(2, SecondTarget());
+        }
+
+        [Fact]
         public void DisposingTransactionCancelsPendingGate()
         {
             using var transaction = ILHookTransaction.Begin();

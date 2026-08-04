@@ -15,8 +15,13 @@ namespace MonoMod.RuntimeDetour
         private sealed class OrderContext
         {
             public readonly long Order;
+            public readonly bool FlushImmediately;
             public long Sequence;
-            public OrderContext(long order) => Order = order;
+            public OrderContext(long order, bool flushImmediately)
+            {
+                Order = order;
+                FlushImmediately = flushImmediately;
+            }
         }
 
         private sealed class PendingTarget
@@ -73,11 +78,15 @@ namespace MonoMod.RuntimeDetour
             }
         }
 
-        /// <summary>Assigns a stable order to hooks queued in the current execution context.</summary>
-        public static IDisposable EnterOrder(long order)
+        /// <summary>
+        /// Assigns a stable order to hooks queued in the current execution context.
+        /// When <paramref name="flushImmediately"/> is set, each affected target is
+        /// committed before <see cref="ILHook.Apply"/> returns.
+        /// </summary>
+        public static IDisposable EnterOrder(long order, bool flushImmediately = false)
         {
             var previous = currentOrder.Value;
-            currentOrder.Value = new OrderContext(order);
+            currentOrder.Value = new OrderContext(order, flushImmediately);
             return new OrderScope(previous);
         }
 
@@ -87,38 +96,42 @@ namespace MonoMod.RuntimeDetour
             get { lock (sync) return pendingCount; }
         }
 
-        internal static bool TryQueue(ILHook hook)
+        internal static bool TryQueue(ILHook hook, out Action? afterApply)
         {
+            afterApply = null;
             lock (sync)
             {
-                var transaction = activeTransaction;
-                if (transaction is null || transaction.state != 0)
+                var active = activeTransaction;
+                if (active is null || active.state != 0)
                     return false;
                 if (pendingOwners.ContainsKey(hook))
                     return true;
 
                 var order = currentOrder.Value;
-                var global = ++transaction.globalSequence;
-                if (!transaction.targets.TryGetValue(hook.ManagedState, out var target))
+                var global = ++active.globalSequence;
+                if (!active.targets.TryGetValue(hook.ManagedState, out var target))
                 {
-                    target = new PendingTarget(transaction, hook, global);
-                    transaction.targets.Add(hook.ManagedState, target);
+                    target = new PendingTarget(active, hook, global);
+                    active.targets.Add(hook.ManagedState, target);
                 }
 
                 target.Hooks.Add((hook, order?.Order ?? long.MaxValue, order is null ? 0 : ++order.Sequence, global));
-                pendingOwners.Add(hook, transaction);
-                transaction.pendingCount++;
+                pendingOwners.Add(hook, active);
+                active.pendingCount++;
                 hook.SetTransactionPending(true);
                 try
                 {
                     hook.ManagedState.ActivateILHookTransactionGate(target.BeforeInvoke, target.Factory);
-                    return true;
                 }
                 catch
                 {
-                    transaction.RemovePending(target, hook, deactivateEmptyTarget: true);
+                    active.RemovePending(target, hook, deactivateEmptyTarget: true);
                     throw;
                 }
+
+                if (order?.FlushImmediately == true)
+                    afterApply = target.BeforeInvoke;
+                return true;
             }
         }
 
