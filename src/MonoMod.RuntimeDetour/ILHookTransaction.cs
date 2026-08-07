@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using MonoMod.Core;
 
 namespace MonoMod.RuntimeDetour
@@ -37,7 +38,7 @@ namespace MonoMod.RuntimeDetour
                 State = hook.ManagedState;
                 Factory = hook.HookState.Factory;
                 FirstSequence = firstSequence;
-                BeforeInvoke = () => transaction.CommitTarget(this);
+                BeforeInvoke = () => transaction.CommitTargetFromGate(this);
             }
         }
 
@@ -64,17 +65,34 @@ namespace MonoMod.RuntimeDetour
         private long globalSequence;
         private int pendingCount;
         private int state;
+        private int gateCommittedHooks;
+        private int gateCommittedTargets;
+        private int eagerCommittedHooks;
+        private int eagerCommittedTargets;
+        private readonly Action<Action>? commitSerializer;
+        private readonly bool installInvocationGates;
 
-        private ILHookTransaction() { }
+        private ILHookTransaction(Action<Action>? commitSerializer, bool installInvocationGates)
+        {
+            this.commitSerializer = commitSerializer;
+            this.installInvocationGates = installInvocationGates;
+        }
 
         /// <summary>Starts the process-wide IL-hook transaction.</summary>
         public static ILHookTransaction Begin()
+            => Begin(null, installInvocationGates: true);
+
+        /// <summary>
+        /// Starts the process-wide IL-hook transaction with an optional commit serializer
+        /// and optional target invocation gates.
+        /// </summary>
+        public static ILHookTransaction Begin(Action<Action>? commitSerializer, bool installInvocationGates = true)
         {
             lock (sync)
             {
                 if (activeTransaction is not null)
                     throw new InvalidOperationException("An ILHook transaction is already active");
-                return activeTransaction = new ILHookTransaction();
+                return activeTransaction = new ILHookTransaction(commitSerializer, installInvocationGates);
             }
         }
 
@@ -119,18 +137,21 @@ namespace MonoMod.RuntimeDetour
                 pendingOwners.Add(hook, active);
                 active.pendingCount++;
                 hook.SetTransactionPending(true);
-                try
+                if (active.installInvocationGates)
                 {
-                    hook.ManagedState.ActivateILHookTransactionGate(target.BeforeInvoke, target.Factory);
-                }
-                catch
-                {
-                    active.RemovePending(target, hook, deactivateEmptyTarget: true);
-                    throw;
+                    try
+                    {
+                        hook.ManagedState.ActivateILHookTransactionGate(target.BeforeInvoke, target.Factory);
+                    }
+                    catch
+                    {
+                        active.RemovePending(target, hook, deactivateEmptyTarget: true);
+                        throw;
+                    }
                 }
 
                 if (order?.FlushImmediately == true)
-                    afterApply = target.BeforeInvoke;
+                    afterApply = () => active.CommitTargetEager(target);
                 return true;
             }
         }
@@ -149,6 +170,13 @@ namespace MonoMod.RuntimeDetour
 
         /// <summary>Commits pending hooks, rebuilding each target method at most once.</summary>
         public (int Hooks, int Targets) Flush()
+            => FlushCore(1);
+
+        /// <summary>Commits targets concurrently while preserving per-assembly manipulator serialization in the detour manager.</summary>
+        public (int Hooks, int Targets) FlushParallel(int maxDegreeOfParallelism)
+            => FlushCore(Math.Max(1, maxDegreeOfParallelism));
+
+        private (int Hooks, int Targets) FlushCore(int maxDegreeOfParallelism)
         {
             PendingTarget[] snapshot;
             lock (sync)
@@ -165,12 +193,26 @@ namespace MonoMod.RuntimeDetour
             var completed = false;
             try
             {
-                foreach (var target in snapshot)
+                if (maxDegreeOfParallelism == 1)
                 {
-                    var committed = CommitTarget(target);
-                    hooks += committed;
-                    if (committed != 0)
-                        committedTargets++;
+                    foreach (var target in snapshot)
+                    {
+                        var committed = CommitTarget(target);
+                        hooks += committed;
+                        if (committed != 0)
+                            committedTargets++;
+                    }
+                }
+                else
+                {
+                    Parallel.ForEach(snapshot, new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism }, target =>
+                    {
+                        var committed = CommitTargetDirect(target);
+                        if (committed == 0)
+                            return;
+                        Interlocked.Add(ref hooks, committed);
+                        Interlocked.Increment(ref committedTargets);
+                    });
                 }
                 lock (sync) state = 2;
                 completed = true;
@@ -186,11 +228,80 @@ namespace MonoMod.RuntimeDetour
             }
         }
 
+        /// <summary>Commits selected pending targets while leaving the transaction active.</summary>
+        public (int Hooks, int Targets) FlushTargets(IReadOnlySet<string> methodSignatures)
+        {
+            if (methodSignatures is null)
+                throw new ArgumentNullException(nameof(methodSignatures));
+
+            PendingTarget[] snapshot;
+            lock (sync)
+            {
+                if (!ReferenceEquals(activeTransaction, this) || state != 0)
+                    throw new InvalidOperationException("The ILHook transaction is not active");
+                snapshot = targets.Values
+                    .Where(target => methodSignatures.Contains(target.State.Source.ToString() ?? target.State.Source.Name))
+                    .OrderBy(target => target.FirstSequence)
+                    .ToArray();
+            }
+
+            var hooks = 0;
+            var committedTargets = 0;
+            foreach (var target in snapshot)
+            {
+                var committed = CommitTarget(target);
+                if (committed == 0)
+                    continue;
+                hooks += committed;
+                committedTargets++;
+            }
+            return (hooks, committedTargets);
+        }
+
+        /// <summary>Gets commits forced by invoking a target before the final transaction flush.</summary>
+        public (int Hooks, int Targets) GetGateCommitStatistics()
+            => (Volatile.Read(ref gateCommittedHooks), Volatile.Read(ref gateCommittedTargets));
+
+        /// <summary>Gets commits requested explicitly by an eager transaction order.</summary>
+        public (int Hooks, int Targets) GetEagerCommitStatistics()
+            => (Volatile.Read(ref eagerCommittedHooks), Volatile.Read(ref eagerCommittedTargets));
+
+        private void CommitTargetFromGate(PendingTarget target)
+        {
+            var committed = CommitTarget(target);
+            if (committed == 0)
+                return;
+            Interlocked.Add(ref gateCommittedHooks, committed);
+            Interlocked.Increment(ref gateCommittedTargets);
+        }
+
+        private void CommitTargetEager(PendingTarget target)
+        {
+            var committed = CommitTarget(target);
+            if (committed == 0)
+                return;
+            Interlocked.Add(ref eagerCommittedHooks, committed);
+            Interlocked.Increment(ref eagerCommittedTargets);
+        }
+
         private int CommitTarget(PendingTarget target)
         {
-            lock (commitGate)
-                return CommitTargetLocked(target);
+            var committed = 0;
+            void CommitSerialized()
+            {
+                lock (commitGate)
+                    committed = CommitTargetLocked(target);
+            }
+
+            if (commitSerializer is null)
+                CommitSerialized();
+            else
+                commitSerializer(CommitSerialized);
+            return committed;
         }
+
+        private int CommitTargetDirect(PendingTarget target)
+            => CommitTargetLocked(target);
 
         private int CommitTargetLocked(PendingTarget target)
         {

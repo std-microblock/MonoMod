@@ -15,6 +15,8 @@ namespace MonoMod.RuntimeDetour
 {
     public static partial class DetourManager
     {
+        private static readonly ConcurrentDictionary<Assembly, object> ilManipulatorExecutionLocks = new();
+
         #region Detour chain
         internal abstract class ManagedChainNode
         {
@@ -671,13 +673,13 @@ namespace MonoMod.RuntimeDetour
                 var cur = ilhookGraph.ListHead;
                 while (cur is not null)
                 {
-                    InvokeManipulator(cur.ChainNode, def);
+                    InvokeManipulatorSerializedByAssembly(cur.ChainNode, def);
                     cur = cur.Next;
                 }
 
                 foreach (var node in noConfigIlhooks)
                 {
-                    InvokeManipulator(node, def);
+                    InvokeManipulatorSerializedByAssembly(node, def);
                 }
 
                 var eoc = dmd.Generate();
@@ -708,6 +710,14 @@ namespace MonoMod.RuntimeDetour
                 // and reusing it outside of the IL manipulation context.
                 il.MakeReadOnly();
                 return;
+            }
+
+            private static void InvokeManipulatorSerializedByAssembly(ILHookEntry entry, MethodDefinition def)
+            {
+                var assembly = entry.Manip.Method.DeclaringType?.Assembly ?? entry.Manip.Method.Module.Assembly;
+                var gate = ilManipulatorExecutionLocks.GetOrAdd(assembly, static _ => new object());
+                lock (gate)
+                    InvokeManipulator(entry, def);
             }
 
             private void CleanILContexts()
