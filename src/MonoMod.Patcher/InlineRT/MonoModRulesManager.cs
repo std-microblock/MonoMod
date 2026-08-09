@@ -1,11 +1,14 @@
 ﻿using Mono.Cecil;
 using MonoMod.Utils;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace MonoMod.InlineRT
 {
@@ -15,8 +18,11 @@ namespace MonoMod.InlineRT
         private static readonly Assembly MonoModAsm = typeof(MonoModRulesManager).Assembly;
 
         private static long PrevID;
+        private static readonly object ModderMapLock = new object();
         private static readonly Dictionary<long, WeakReference> ModderMap = new Dictionary<long, WeakReference>();
         private static readonly Dictionary<WeakReference, long> IDMap = new Dictionary<WeakReference, long>(new WeakReferenceComparer());
+        private static readonly ConditionalWeakTable<Assembly, WeakReference> RulesAssemblyModderMap = new ConditionalWeakTable<Assembly, WeakReference>();
+        private static readonly ConcurrentDictionary<string, Lazy<byte[]>> RulesAssemblyCache = new ConcurrentDictionary<string, Lazy<byte[]>>();
 
         public static MonoModder Modder
         {
@@ -30,6 +36,9 @@ namespace MonoMod.InlineRT
                     Assembly asm = method.DeclaringType.Assembly;
                     if (asm == MonoModAsm)
                         continue;
+                    if (RulesAssemblyModderMap.TryGetValue(asm, out WeakReference mappedModder)
+                        && mappedModder.Target is MonoModder mapped)
+                        return mapped;
                     MonoModder modder = GetModder(method.DeclaringType.Assembly.GetName().Name);
                     if (modder != null)
                         return modder;
@@ -58,18 +67,24 @@ namespace MonoMod.InlineRT
         public static void Register(MonoModder self)
         {
             var weak = new WeakReference(self);
-            if (IDMap.ContainsKey(weak))
-                throw new InvalidOperationException("MonoModder instance already registered in MMILProxyManager");
-            var id = IDMap[weak] = PrevID++;
-            ModderMap[id] = weak;
+            lock (ModderMapLock)
+            {
+                if (IDMap.ContainsKey(weak))
+                    throw new InvalidOperationException("MonoModder instance already registered in MMILProxyManager");
+                var id = IDMap[weak] = PrevID++;
+                ModderMap[id] = weak;
+            }
         }
 
         public static long GetId(MonoModder self)
         {
             var weak = new WeakReference(self);
-            if (!IDMap.TryGetValue(weak, out var id))
-                throw new InvalidOperationException("MonoModder instance wasn't registered in MMILProxyManager");
-            return id;
+            lock (ModderMapLock)
+            {
+                if (!IDMap.TryGetValue(weak, out var id))
+                    throw new InvalidOperationException("MonoModder instance wasn't registered in MMILProxyManager");
+                return id;
+            }
         }
 
         public static MonoModder GetModder(string asmName)
@@ -82,9 +97,12 @@ namespace MonoMod.InlineRT
             idString = idString.Substring(0, idString.IndexOf(']', StringComparison.Ordinal));
             if (!long.TryParse(idString, out var id))
                 throw new InvalidOperationException($"Cannot get MonoModder ID from assembly name {asmName}");
-            if (!ModderMap.TryGetValue(id, out WeakReference modder) || !modder.IsAlive)
-                return null;
-            return (MonoModder)modder.Target;
+            lock (ModderMapLock)
+            {
+                if (!ModderMap.TryGetValue(id, out WeakReference modder) || !modder.IsAlive)
+                    return null;
+                return (MonoModder)modder.Target;
+            }
         }
 
         public static Type ExecuteRules(this MonoModder self, TypeDefinition orig)
@@ -99,8 +117,25 @@ namespace MonoMod.InlineRT
                 // Don't add scope to Mods, as that'd affect any further patching passes.
             }
 
+            var cacheKey = $"{scope.Mvid:N}|{orig.FullName}|{scope.Architecture}|{scope.Runtime}|{string.Join(";", scope.AssemblyReferences.Select(reference => reference.FullName).OrderBy(name => name, StringComparer.Ordinal))}";
+            var cached = RulesAssemblyCache.GetOrAdd(cacheKey, _ => new Lazy<byte[]>(
+                () => BuildRulesAssembly(self, orig),
+                LazyThreadSafetyMode.ExecutionAndPublication));
+
+            Assembly asm = Assembly.Load(cached.Value);
+            RulesAssemblyModderMap.Add(asm, new WeakReference(self));
+
+            Type rules = asm.GetType(orig.FullName);
+            RuntimeHelpers.RunClassConstructor(rules.TypeHandle);
+
+            return rules;
+        }
+
+        private static byte[] BuildRulesAssembly(MonoModder self, TypeDefinition orig)
+        {
+            var scope = (ModuleDefinition)orig.Scope;
             var wrapper = ModuleDefinition.CreateModule(
-                $"{orig.Module.Name.Substring(0, orig.Module.Name.Length - 4)}.MonoModRules [MMILRT, ID:{GetId(self)}]",
+                $"{orig.Module.Name.Substring(0, orig.Module.Name.Length - 4)}.MonoModRules [MMILRT]",
                 new ModuleParameters()
                 {
                     Architecture = orig.Module.Architecture,
@@ -126,46 +161,37 @@ namespace MonoMod.InlineRT
             var missingDependencyThrow = self.MissingDependencyThrow;
             self.MissingDependencyThrow = false;
 
-            // Copy all dependencies.
-            wrapper.AssemblyReferences.AddRange(scope.AssemblyReferences);
-            wrapperMod.DependencyMap[wrapper] = new List<ModuleDefinition>(self.DependencyMap[scope]);
-
-            // Only add a copy of the map - adding the MMILRT asm itself to the map only causes issues.
-            wrapperMod.DependencyCache.AddRange(self.DependencyCache);
-            foreach (KeyValuePair<ModuleDefinition, List<ModuleDefinition>> mapping in self.DependencyMap)
-                wrapperMod.DependencyMap[mapping.Key] = new List<ModuleDefinition>(mapping.Value);
-
-            wrapperMod.Mods.AddRange(self.Mods);
-            // Required as the relinker only deep-relinks if the method the type comes from is a mod.
-            // Fixes nasty reference import sharing issues.
-            wrapperMod.Mods.Add(self.Module);
-
-            wrapperMod.PrePatchType(orig, forceAdd: true);
-            wrapperMod.PatchType(orig);
-            TypeDefinition rulesCecil = wrapper.GetType(orig.FullName);
-            // wrapperMod.PatchRefsInType(rulesCecil);
-            wrapperMod.PatchRefs(); // Runs any special passes in-between, f.e. upgrading from pre-split to post-split.
-
-            Assembly asm;
-            using (var asmStream = new MemoryStream())
+            try
             {
-                wrapperMod.Write(asmStream);
-                asmStream.Seek(0, SeekOrigin.Begin);
-                asm = ReflectionHelper.Load(asmStream);
+                // Copy all dependencies.
+                wrapper.AssemblyReferences.AddRange(scope.AssemblyReferences);
+                wrapperMod.DependencyMap[wrapper] = new List<ModuleDefinition>(self.DependencyMap[scope]);
+
+                // Only add a copy of the map - adding the MMILRT asm itself to the map only causes issues.
+                wrapperMod.DependencyCache.AddRange(self.DependencyCache);
+                foreach (KeyValuePair<ModuleDefinition, List<ModuleDefinition>> mapping in self.DependencyMap)
+                    wrapperMod.DependencyMap[mapping.Key] = new List<ModuleDefinition>(mapping.Value);
+
+                wrapperMod.Mods.AddRange(self.Mods);
+                // Required as the relinker only deep-relinks if the method the type comes from is a mod.
+                // Fixes nasty reference import sharing issues.
+                wrapperMod.Mods.Add(self.Module);
+
+                wrapperMod.PrePatchType(orig, forceAdd: true);
+                wrapperMod.PatchType(orig);
+                // wrapperMod.PatchRefsInType(wrapper.GetType(orig.FullName));
+                wrapperMod.PatchRefs(); // Runs any special passes in-between, f.e. upgrading from pre-split to post-split.
+
+                using (var asmStream = new MemoryStream())
+                {
+                    wrapperMod.Write(asmStream);
+                    return asmStream.ToArray();
+                }
             }
-
-            /*/
-            using (FileStream debugStream = File.OpenWrite(Path.Combine(
-                self.DependencyDirs[0], $"{orig.Module.Name.Substring(0, orig.Module.Name.Length - 4)}.MonoModRules-MMILRT.dll")))
-                wrapperMod.Write(debugStream);
-            /**/
-
-            self.MissingDependencyThrow = missingDependencyThrow;
-
-            Type rules = asm.GetType(orig.FullName);
-            RuntimeHelpers.RunClassConstructor(rules.TypeHandle);
-
-            return rules;
+            finally
+            {
+                self.MissingDependencyThrow = missingDependencyThrow;
+            }
         }
 
     }
