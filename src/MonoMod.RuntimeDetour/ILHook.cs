@@ -224,7 +224,6 @@ namespace MonoMod.RuntimeDetour
         {
             CheckDisposed();
 
-            Action? afterApply = null;
             var lockTaken = false;
             try
             {
@@ -232,15 +231,15 @@ namespace MonoMod.RuntimeDetour
                 if (IsApplied)
                     return;
                 MMDbgLog.Trace($"Applying ILHook for {Method}");
-                if (!ILHookTransaction.TryQueue(this, out afterApply))
-                    state.AddILHook(hook, !lockTaken);
+                if (ILHookTransaction.TryQueue(this))
+                    return;
+                state.AddILHook(hook, !lockTaken);
             }
             finally
             {
                 if (lockTaken)
                     state.detourLock.Exit(true);
             }
-            afterApply?.Invoke();
         }
 
         /// <summary>
