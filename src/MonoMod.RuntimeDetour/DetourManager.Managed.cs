@@ -515,6 +515,7 @@ namespace MonoMod.RuntimeDetour
             }
 
             internal void AddILHooksBatch(IReadOnlyList<SingleILHookState> ilhooks,
+                Func<ILContext.Manipulator, IDisposable?>? enterManipulatorGate = null,
                 bool takeLock = true, bool invokeEvents = true)
             {
                 if (ilhooks.Count == 0)
@@ -532,14 +533,14 @@ namespace MonoMod.RuntimeDetour
                     try
                     {
                         PrepareEndOfChain(added[0].Hook.Factory);
-                        UpdateEndOfChain();
+                        UpdateEndOfChain(enterManipulatorGate);
                         UpdateChain(added[^1].Hook.Factory, out _);
                     }
                     catch
                     {
                         for (var index = added.Count - 1; index >= 0; index--)
                             RemoveInsertedILHook(added[index].Hook, added[index].Entry);
-                        UpdateEndOfChain();
+                        UpdateEndOfChain(enterManipulatorGate);
                         UpdateChain(added[0].Hook.Factory, out _);
                         throw;
                     }
@@ -648,6 +649,9 @@ namespace MonoMod.RuntimeDetour
             }
 
             private void UpdateEndOfChain()
+                => UpdateEndOfChain(null);
+
+            private void UpdateEndOfChain(Func<ILContext.Manipulator, IDisposable?>? enterManipulatorGate)
             {
                 Helpers.Assert(SourceClone is not null);
 
@@ -671,13 +675,13 @@ namespace MonoMod.RuntimeDetour
                 var cur = ilhookGraph.ListHead;
                 while (cur is not null)
                 {
-                    InvokeManipulator(cur.ChainNode, def);
+                    InvokeManipulator(cur.ChainNode, def, enterManipulatorGate);
                     cur = cur.Next;
                 }
 
                 foreach (var node in noConfigIlhooks)
                 {
-                    InvokeManipulator(node, def);
+                    InvokeManipulator(node, def, enterManipulatorGate);
                 }
 
                 var eoc = dmd.Generate();
@@ -690,13 +694,15 @@ namespace MonoMod.RuntimeDetour
                 EndOfChain = eoc;
             }
 
-            private static void InvokeManipulator(ILHookEntry entry, MethodDefinition def)
+            private static void InvokeManipulator(ILHookEntry entry, MethodDefinition def,
+                Func<ILContext.Manipulator, IDisposable?>? enterManipulatorGate = null)
             {
                 //entry.LastContext?.Dispose(); // we can't safely clean up the old context until after we've updated the chain to point at the new method
                 entry.IsApplied = true;
                 var il = new ILContext(def);
                 entry.CurrentContext = il;
-                il.Invoke(entry.Manip);
+                using (enterManipulatorGate?.Invoke(entry.Manip))
+                    il.Invoke(entry.Manip);
                 if (il.IsReadOnly)
                 {
                     il.Dispose();
