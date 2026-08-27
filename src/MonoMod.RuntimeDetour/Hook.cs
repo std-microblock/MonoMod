@@ -53,7 +53,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="source">The source method.</param>
         /// <param name="target">The target method.</param>
         public Hook(MethodBase source, MethodInfo target)
-            : this(source, target, DetourContext.GetDefaultConfig()) { }
+            : this(source, target, DetourContext.GetDefaultManagedHookConfig()) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> using the methods specified by expression trees. Each expression tree must consist only of
@@ -84,7 +84,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="target">The target method.</param>
         /// <param name="applyByDefault">Whether or not this hook should be applied when the constructor finishes.</param>
         public Hook(MethodBase source, MethodInfo target, bool applyByDefault)
-            : this(source, target, DetourContext.GetDefaultConfig(), applyByDefault) { }
+            : this(source, target, DetourContext.GetDefaultManagedHookConfig(), applyByDefault) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> using the provided <see cref="DetourConfig"/> and methods specified by expression trees. Each expression tree must consist only of
@@ -193,7 +193,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="target">The target method.</param>
         /// <param name="targetObj">The <see langword="this"/> object to call the target method on.</param>
         public Hook(MethodBase source, MethodInfo target, object? targetObj)
-            : this(source, target, targetObj, DetourContext.GetDefaultConfig()) { }
+            : this(source, target, targetObj, DetourContext.GetDefaultManagedHookConfig()) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> using the methods specified by expression trees, and specified target object. Each expression tree must consist only of
@@ -227,7 +227,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="targetObj">The <see langword="this"/> object to call the target method on.</param>
         /// <param name="applyByDefault">Whether or not this hook should be applied when the constructor finishes.</param>
         public Hook(MethodBase source, MethodInfo target, object? targetObj, bool applyByDefault)
-            : this(source, target, targetObj, DetourContext.GetDefaultConfig(), applyByDefault) { }
+            : this(source, target, targetObj, DetourContext.GetDefaultManagedHookConfig(), applyByDefault) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> using the provided <see cref="DetourConfig"/>, methods specified by expression trees, and specified target object.
@@ -327,7 +327,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="source">The method to detour.</param>
         /// <param name="target">The target delegate.</param>
         public Hook(MethodBase source, Delegate target)
-            : this(source, target, DetourContext.GetDefaultConfig()) { }
+            : this(source, target, DetourContext.GetDefaultManagedHookConfig()) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> detouring the method specified by the provided expression tree to the provided delegate.
@@ -356,7 +356,7 @@ namespace MonoMod.RuntimeDetour
         /// <param name="target">The target delegate.</param>
         /// <param name="applyByDefault">Whether or not this hook should be applied when the constructor finishes.</param>
         public Hook(MethodBase source, Delegate target, bool applyByDefault)
-            : this(source, target, DetourContext.GetDefaultConfig(), applyByDefault) { }
+            : this(source, target, DetourContext.GetDefaultManagedHookConfig(), applyByDefault) { }
 
         /// <summary>
         /// Constructs a <see cref="Hook"/> detouring the method specified by the provided expression tree to the provided delegate.
@@ -555,7 +555,10 @@ namespace MonoMod.RuntimeDetour
             Helpers.ThrowIfArgumentNull(factory);
 
             this.factory = factory;
-            Config = config;
+            // A caller explicitly passing null still participates in Everest's managed-hook
+            // startup ordering context. Explicit non-null configs keep their original
+            // priority / Before / After semantics.
+            Config = config ?? DetourContext.GetDefaultManagedHookConfig();
             Source = PlatformTriple.Current.GetIdentifiable(source);
             Target = target;
 

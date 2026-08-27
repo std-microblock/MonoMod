@@ -104,6 +104,26 @@ namespace MonoMod.RuntimeDetour
         }
 
         /// <summary>
+        /// Gets the default <see cref="DetourConfig"/> for a managed <see cref="Hook"/>.
+        /// Contexts can specialize managed-hook ordering without affecting IL or native hooks.
+        /// </summary>
+        internal static DetourConfig? GetDefaultManagedHookConfig()
+        {
+            return TryGetCurrentManagedHookConfig(out var cfg) ? cfg : null;
+        }
+
+        /// <summary>Gets the managed-hook-specific config active at the current location.</summary>
+        public static DetourConfig? CurrentManagedHookConfig
+            => TryGetCurrentManagedHookConfig(out var cfg) ? cfg : null;
+
+        /// <summary>
+        /// Gets whether managed hooks at the current location should use Everest's legacy
+        /// priority-0 category, or <see langword="null"/> when no context specifies it.
+        /// </summary>
+        public static bool? CurrentManagedHookLegacyDefault
+            => TryGetCurrentManagedHookLegacyDefault(out var legacyDefault) ? legacyDefault : null;
+
+        /// <summary>
         /// Gets the default <see cref="IDetourFactory"/> at this location.
         /// </summary>
         /// <remarks>
@@ -130,6 +150,22 @@ namespace MonoMod.RuntimeDetour
         /// <param name="config">The <see cref="DetourConfig"/> provided by this context.</param>
         /// <returns><see langword="true"/> if this context was able to provide a <see cref="DetourConfig"/>; <see langword="false"/> otherwise.</returns>
         protected abstract bool TryGetConfig(out DetourConfig? config);
+
+        /// <summary>
+        /// Tries to get the managed-hook-specific <see cref="DetourConfig"/> provided by this context.
+        /// The default implementation uses the regular detour config.
+        /// </summary>
+        protected virtual bool TryGetManagedHookConfig(out DetourConfig? config)
+        {
+            return TryGetConfig(out config);
+        }
+
+        /// <summary>Tries to classify managed hooks as legacy or native RuntimeDetour hooks.</summary>
+        protected virtual bool TryGetManagedHookLegacyDefault(out bool legacyDefault)
+        {
+            legacyDefault = false;
+            return false;
+        }
 
         /// <summary>
         /// Gets the <see cref="DetourConfig"/> active at the current location, if any.
@@ -167,6 +203,40 @@ namespace MonoMod.RuntimeDetour
             }
 
             config = null;
+            return false;
+        }
+
+        private static bool TryGetCurrentManagedHookConfig(out DetourConfig? config)
+        {
+            var scope = current;
+            while (scope is not null)
+            {
+                if (scope.Active && scope.Context.TryGetManagedHookConfig(out config))
+                    return true;
+                scope = scope.Prev;
+            }
+
+            if (globalCurrent is { } gc && gc.TryGetManagedHookConfig(out config))
+                return true;
+
+            config = null;
+            return false;
+        }
+
+        private static bool TryGetCurrentManagedHookLegacyDefault(out bool legacyDefault)
+        {
+            var scope = current;
+            while (scope is not null)
+            {
+                if (scope.Active && scope.Context.TryGetManagedHookLegacyDefault(out legacyDefault))
+                    return true;
+                scope = scope.Prev;
+            }
+
+            if (globalCurrent is { } gc && gc.TryGetManagedHookLegacyDefault(out legacyDefault))
+                return true;
+
+            legacyDefault = false;
             return false;
         }
 
@@ -259,6 +329,43 @@ namespace MonoMod.RuntimeDetour
         {
             config = cfg;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// A <see cref="DetourContext"/> which configures managed <see cref="Hook"/> instances
+    /// without changing the configuration of IL or native hooks.
+    /// </summary>
+    public class ManagedHookConfigContext : EmptyDetourContext
+    {
+        private readonly DetourConfig? cfg;
+        private readonly bool? legacyDefault;
+
+        /// <summary>Constructs a managed-hook-only config context.</summary>
+        public ManagedHookConfigContext(DetourConfig? cfg)
+            : this(cfg, null)
+        {
+        }
+
+        /// <summary>Constructs a managed-hook-only config context with a stable hook category.</summary>
+        public ManagedHookConfigContext(DetourConfig? cfg, bool? legacyDefault)
+        {
+            this.cfg = cfg;
+            this.legacyDefault = legacyDefault;
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryGetManagedHookConfig(out DetourConfig? config)
+        {
+            config = cfg;
+            return true;
+        }
+
+        /// <inheritdoc/>
+        protected override bool TryGetManagedHookLegacyDefault(out bool legacyDefault)
+        {
+            legacyDefault = this.legacyDefault.GetValueOrDefault();
+            return this.legacyDefault.HasValue;
         }
     }
 
