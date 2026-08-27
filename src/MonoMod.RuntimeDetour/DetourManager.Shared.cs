@@ -56,48 +56,35 @@ namespace MonoMod.RuntimeDetour
 
             private static void PrioInsert(List<DepGraphNode<TNode>> list, DepGraphNode<TNode> node)
             {
-                if (node.Config.Priority is not { } nPrio)
-                {
-                    list.Add(node);
-                    return;
-                }
+                list.Insert(FindOrderInsertIndex(list, node), node);
+            }
 
-                var insertIdx = -1;
+            private static int FindOrderInsertIndex(List<DepGraphNode<TNode>> list, DepGraphNode<TNode> node)
+            {
+                int? nPrio = node.Config.Priority;
                 for (var i = 0; i < list.Count; i++)
                 {
                     var cur = list[i];
-                    if (cur.Config.Priority is { } cPrio)
+                    int? cPrio = cur.Config.Priority;
+                    if (nPrio is { } nPriority)
                     {
-                        // if the current node is the first node with lower or equal priority, insert here
-                        if (nPrio >= cPrio)
-                        {
-                            insertIdx = i;
-                            break;
-                        }
+                        if (cPrio is not { } cPriority)
+                            return i;
+                        if (nPriority > cPriority
+                            || nPriority == cPriority && node.Config.SubPriority >= cur.Config.SubPriority)
+                            return i;
                     }
-                    else
+                    else if (cPrio is null)
                     {
-                        // if we've hit the block of no priorities, then we have our location
-                        insertIdx = i;
-                        break;
-                    }
-                }
-
-                if (insertIdx < 0)
-                {
-                    insertIdx = list.Count;
-                }
-                else
-                {
-                    // ensure that nodes with higher sub-priority come first
-                    for (; insertIdx < list.Count; insertIdx++)
-                    {
-                        var cur = list[insertIdx];
-                        if (cur.Config.Priority != node.Config.Priority || cur.Config.SubPriority <= node.Config.SubPriority)
-                            break;
+                        // Preserve the original insertion order for ordinary null-config hooks.
+                        // A non-zero sub-priority opts into deterministic fallback ordering.
+                        if (node.Config.SubPriority == 0 && cur.Config.SubPriority == 0)
+                            continue;
+                        if (node.Config.SubPriority >= cur.Config.SubPriority)
+                            return i;
                     }
                 }
-                list.Insert(insertIdx, node);
+                return list.Count;
             }
 
             public void Insert(DepGraphNode<TNode> node)
@@ -107,28 +94,10 @@ namespace MonoMod.RuntimeDetour
                 node.Visited = false;
                 node.Visiting = false;
 
-                var insertIdx = -1;
                 for (var i = 0; i < nodes.Count; i++)
                 {
                     var cur = nodes[i];
                     cur.Visited = false;
-
-                    if (insertIdx < 0 && node.Config.Priority is { } nPrio)
-                    {
-                        // if the current node is the first node with lower or equal priority, insert here
-                        if (cur.Config.Priority is { } cPrio)
-                        {
-                            if (nPrio >= cPrio)
-                            {
-                                insertIdx = i;
-                            }
-                        }
-                        else
-                        {
-                            // if we've hit the block of no priorities, then we have our location
-                            insertIdx = i;
-                        }
-                    }
 
                     bool isBefore = false,
                         isAfter = false;
@@ -175,21 +144,7 @@ namespace MonoMod.RuntimeDetour
                     }
                 }
 
-                if (insertIdx < 0)
-                {
-                    insertIdx = nodes.Count;
-                }
-                else
-                {
-                    // ensure that nodes with higher sub-priority come first
-                    for (; insertIdx < nodes.Count; insertIdx++)
-                    {
-                        var cur = nodes[insertIdx];
-                        if (cur.Config.Priority != node.Config.Priority || cur.Config.SubPriority <= node.Config.SubPriority)
-                            break;
-                    }
-                }
-                nodes.Insert(insertIdx, node);
+                nodes.Insert(FindOrderInsertIndex(nodes, node), node);
 
                 UpdateList();
             }

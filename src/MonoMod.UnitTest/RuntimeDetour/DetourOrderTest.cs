@@ -101,6 +101,79 @@ namespace MonoMod.UnitTest
 
         }
 
+        [Fact]
+        public void TestNullPrioritySubPriorityOrder()
+        {
+            var original = typeof(DetourOrderTest).GetMethod("TestMethod");
+            var actual = new List<string>();
+
+            using (new Hook(
+                original,
+                new Func<Func<int, int, int>, int, int, int>((orig, a, b) =>
+                {
+                    actual.Add("Earlier");
+                    return orig(a, b);
+                }),
+                new DetourConfig("Earlier", null, null, null, 1)
+            ))
+            using (new Hook(
+                original,
+                new Func<Func<int, int, int>, int, int, int>((orig, a, b) =>
+                {
+                    actual.Add("Later");
+                    return orig(a, b);
+                }),
+                new DetourConfig("Later", null, null, null, 2)
+            ))
+            {
+                TestMethod(2, 3);
+                Assert.Equal(new[] { "Later", "Earlier" }, actual);
+            }
+        }
+
+        [Fact]
+        public void TestExplicitOrderOverridesFallbackSubPriority()
+        {
+            var original = typeof(DetourOrderTest).GetMethod("TestMethod");
+            var actual = new List<string>();
+
+            using (new Hook(
+                original,
+                new Func<Func<int, int, int>, int, int, int>((orig, a, b) =>
+                {
+                    actual.Add("JackalHelper");
+                    return orig(a, b);
+                }),
+                new DetourConfig("JackalHelper", 0, null, null, int.MinValue + 1)
+            ))
+            using (new Hook(
+                original,
+                new Func<Func<int, int, int>, int, int, int>((orig, a, b) =>
+                {
+                    actual.Add("SkinModHelperPlus");
+                    return orig(a, b);
+                }),
+                new DetourConfig("SkinModHelperPlus", 0, null, null, int.MinValue + 2)
+            ))
+            using (new Hook(
+                original,
+                new Func<Func<int, int, int>, int, int, int>((orig, a, b) =>
+                {
+                    actual.Add("Hyperline");
+                    return orig(a, b);
+                }),
+                new DetourConfig(
+                    "Hyperline",
+                    null,
+                    before: new[] { "SkinModHelperPlus" },
+                    after: new[] { "JackalHelper" })
+            ))
+            {
+                TestMethod(2, 3);
+                Assert.Equal(new[] { "JackalHelper", "Hyperline", "SkinModHelperPlus" }, actual);
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static int TestMethod(int a, int b)
         {
